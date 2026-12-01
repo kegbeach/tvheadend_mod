@@ -470,7 +470,7 @@ async function onLoginClick() {
       drawer focused on navigation only.
     -->
     <div class="nav-rail__footer">
-      <RailInfoArea :compact="compact" />
+      <RailInfoArea :compact="compact" full-username />
     </div>
     <!--
       Login / logout — a SIBLING of the info-area footer, not
@@ -794,6 +794,11 @@ async function onLoginClick() {
   display: flex;
   flex-direction: column;
   gap: var(--tvh-space-1);
+}
+
+/* The admin cleared Information area: no empty bordered box. */
+.nav-rail__footer:empty {
+  display: none;
 }
 
 @media (max-width: 767px) {

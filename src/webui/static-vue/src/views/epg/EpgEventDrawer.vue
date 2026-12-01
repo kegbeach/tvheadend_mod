@@ -29,10 +29,15 @@
  *   - TimelineView's <EpgTimeline>: opens on event-block click.
  *   - TableView: opens on row click.
  *
- * Action surface: Record / Stop recording / Delete recording (via
- * `<ActionMenu>`, top of body). Buttons swap based on the event's
- * `dvrState`, mirroring the legacy ExtJS dialog at
- * `static/app/epg.js:327-435`.
+ * Action surface (`<ActionMenu>`, top of body), in this order: Play,
+ * the DVR state action (Record / Stop recording / Delete recording,
+ * swapped on the event's `dvrState`), Autorec or Record series, View
+ * DVR entry, then Other showings. Order matters because ActionMenu
+ * overflows from the end of the array, so the first entries are the
+ * ones that stay visible in a narrow drawer. It follows the legacy
+ * ExtJS dialog at `static/app/epg.js:362-447` and DVR Upcoming's
+ * toolbar at `UpcomingView.vue:505-518`, both of which put the
+ * related / alternative showings after the recording actions.
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useDvrEditor } from '@/composables/useDvrEditor'
@@ -131,6 +136,9 @@ export interface EpgEventDetail {
    *     being recorded ⇒ render Stop button.
    *   - `dvrState` starts with `'scheduled'` ⇒ event is scheduled
    *     to record ⇒ render Delete button.
+   *   - `dvrState` starts with `'completed'` ⇒ the entry has
+   *     finished ⇒ render Record button, to record it again. For
+   *     plain `'completed'` it asks first (see recordEvent).
    *   - Neither field present ⇒ no DVR entry ⇒ render Record button.
    * Full taxonomy in `dvr_db.c:704-737` (`scheduled`, `recording`,
    * `recordingError`, `completed`, `completedError`,
@@ -217,6 +225,19 @@ const dvrEditor = useDvrEditor()
  * ExtJS popup, which builds a fresh combo per dialog). */
 const selectedConfigUuid = ref<string>('')
 
+/* Keep the selection on a listed profile: the first entry (the
+ * auto-created default config, title "(Default profile)", sorts first
+ * via the leading paren) unless the user picked another that is still
+ * listed. With no entries (fetch failed or returned nothing) it stays
+ * '', which the server still resolves to its default. Runs when the
+ * list arrives and whenever it changes, so a picker hidden with one
+ * profile never keeps a profile that is gone. */
+function syncSelectedConfig(): void {
+  const keys = dvrConfig.entries.map((cfg) => cfg.key)
+  if (!keys.includes(selectedConfigUuid.value)) selectedConfigUuid.value = keys[0] ?? ''
+}
+watch(() => dvrConfig.entries, syncSelectedConfig, { deep: true })
+
 /* Related / alternative showings dialog state. Opens the same
  * EpgRelatedDialog browser DVR Upcoming uses, scoped to this event.
  * `relatedMode` retains the last-picked mode so the dialog always
@@ -265,13 +286,7 @@ watch(
     if (ev.dvrUuid && ev.dvrState?.startsWith('scheduled')) {
       void loadDuplicateOf(ev.dvrUuid)
     }
-    dvrConfig.ensure().then(() => {
-      /* Land on the first entry — the auto-created default config
-       * (title "(Default profile)" sorts first via the leading paren).
-       * If the fetch failed or returned nothing, keep '' — the server
-       * still resolves an empty config_uuid to its default. */
-      selectedConfigUuid.value = dvrConfig.entries[0]?.key ?? ''
-    })
+    dvrConfig.ensure().then(syncSelectedConfig)
   },
   { immediate: true }
 )
@@ -319,14 +334,16 @@ const playProfileChannel = ref<string | null>(null)
  * Mirrors ExtJS' EPG detail dialog at `static/app/epg.js:327-435`.
  * One of three buttons is rendered depending on `event.dvrState`:
  *
- *   - Record         ← no DVR entry. POST `dvr/entry/create_by_event`.
+ *   - Record         ← no DVR entry, or a finished one. POST
+ *                      `dvr/entry/create_by_event`. Confirms
+ *                      first for a `completed` entry.
  *   - Stop recording ← dvrState starts with 'recording'. POST
  *                      `dvr/entry/stop`. Confirms before firing.
  *   - Delete recording ← dvrState starts with 'scheduled'. POST
  *                      `idnode/delete`. Confirms before firing.
  *
- * Confirmation strings copied verbatim from the legacy UI for
- * translation reuse when vue-i18n lands. Confirmations use the
+ * Stop / Delete confirmation strings copied verbatim from the legacy
+ * UI for translation reuse when vue-i18n lands. Confirmations use the
  * themed PrimeVue `<ConfirmDialog>` (`useConfirmDialog`); errors
  * surface via PrimeVue Toast (`useToastNotify`).
  *
@@ -335,9 +352,9 @@ const playProfileChannel = ref<string | null>(null)
  * subscribes to that class and refetches events, so the underlying
  * grid reflects the new state on the next render.
  *
- * The Record call passes `config_uuid: ''` so the server uses the
- * default DVR profile. Users can switch to a non-default config by
- * editing the row from DVR Upcoming after creation.
+ * The Record and Autorec calls pass `config_uuid: selectedConfigUuid`,
+ * the first DVR profile (the default) unless the user picks another
+ * in the picker next to Record, shown with two or more profiles.
  */
 const inflight = ref(false)
 const confirmDialog = useConfirmDialog()
@@ -352,7 +369,8 @@ async function runAction(
   if (confirmText) {
     /* Stop / Delete are destructive — render the accept button red.
      * Record (the only non-destructive action) passes confirmText=null
-     * so this branch is skipped. */
+     * so this branch is skipped. It asks on its own where needed, see
+     * recordEvent. */
     const ok = await confirmDialog.ask(confirmText, { severity: 'danger' })
     if (!ok) return
   }
@@ -369,16 +387,28 @@ async function runAction(
   emit('close')
 }
 
-function recordEvent() {
-  if (!props.event) return
+async function recordEvent(): Promise<void> {
+  const ev = props.event
+  if (!ev) return
   /* Empty `config_uuid` means "use the default DVR config" server-
    * side — see `api_dvr.c:207` `api_dvr_entry_create_by_event`. */
-  runAction(
-    'dvr/entry/create_by_event',
-    { event_id: props.event.eventId, config_uuid: selectedConfigUuid.value },
-    null,
-    t('Failed to schedule recording'),
-  )
+  const params = { event_id: ev.eventId, config_uuid: selectedConfigUuid.value }
+  /* Exact match: `completed` is what the server reports for a
+   * recording it finished, including one stopped early, marked as
+   * previously recorded, or over the data error threshold (DVR
+   * lists that one under Failed, but the EPG row cannot tell).
+   * Record still makes sense there, for the rest of a programme
+   * after Stop recording or for one marked as previously recorded,
+   * so ask first. completedError, completedWarning and
+   * completedRerecord failed or were missed and record at once. */
+  if (ev.dvrState === 'completed') {
+    /* i18n: new string */
+    const ok = await confirmDialog.ask(
+      t('This programme has already been recorded. Record it again?')
+    )
+    if (!ok) return
+  }
+  await runAction('dvr/entry/create_by_event', params, null, t('Failed to schedule recording'))
 }
 
 function stopRecording() {
@@ -588,15 +618,12 @@ function buildPlayAction(ev: EpgEventDetail): ActionDef | null {
   return null
 }
 
-const actions = computed<ActionDef[]>(() => {
-  const ev = props.event
-  if (!ev) return []
-  const out: ActionDef[] = []
-  const play = buildPlayAction(ev)
-  if (play) out.push(play)
-  /* Related / alternative showings — browse-only (anonymous-access
-   * endpoints), so offered to every user regardless of DVR access. */
-  out.push({
+/* Other showings — related broadcasts and alternative showings,
+ * browse-only (anonymous-access endpoints), so offered to every user
+ * regardless of DVR access. It trails the DVR actions on purpose, so
+ * a browse-only dropdown never pushes Record into the `…` overflow. */
+function buildShowingsAction(): ActionDef {
+  return {
     id: 'showings',
     label: t('Other showings'),
     tooltip: t('Find related broadcasts and alternative showings of this programme'),
@@ -614,23 +641,17 @@ const actions = computed<ActionDef[]>(() => {
         onClick: () => openRelated('alternative'),
       },
     ],
-  })
-  /* DVR-specific actions need recorder access. */
-  if (!access.data?.dvr) return out
+  }
+}
+
+/* DVR actions (recorder access only), in overflow-priority order:
+ * the state action (Stop / Delete / Record), Autorec or Record
+ * series, then View DVR entry. Extracted from the actions computed
+ * for the same cognitive-complexity reason as buildPlayAction. */
+function buildDvrActions(ev: EpgEventDetail): ActionDef[] {
+  const out: ActionDef[] = []
   const recording = ev.dvrState?.startsWith('recording') ?? false
   const scheduled = ev.dvrState?.startsWith('scheduled') ?? false
-  /* "View DVR entry" — non-destructive, leads the DVR group.
-   * Whenever the event has an associated DVR entry, offer a path
-   * to inspect/edit it without manually navigating to DVR
-   * Upcoming/Finished/Failed. */
-  if (ev.dvrUuid) {
-    out.push({
-      id: 'view',
-      label: t('View DVR entry'),
-      tooltip: t("Open this event's DVR entry"),
-      onClick: viewDvrEntry,
-    })
-  }
   if (recording) {
     out.push({
       id: 'stop',
@@ -654,8 +675,9 @@ const actions = computed<ActionDef[]>(() => {
      * The picker rides on the action itself so ActionMenu's
      * width-aware overflow keeps the picker glued to the button:
      * if Record overflows into the `…` menu, the picker goes with
-     * it. Picker is skipped on dvrUuid-bearing events (View / Stop
-     * / Delete branches above) where it would have no effect. */
+     * it. Picker is skipped on the Stop / Delete branches above
+     * (recording or scheduled entries), where it would have no
+     * effect. */
     const profileOptions = dvrConfig.entries.map((cfg) => ({
       value: String(cfg.key),
       label: cfg.val,
@@ -666,8 +688,11 @@ const actions = computed<ActionDef[]>(() => {
       tooltip: t('Record this program now'),
       disabled: inflight.value,
       onClick: recordEvent,
+      /* Only offer the picker when there is a choice: with a single
+       * profile it would take action-row width for nothing. The
+       * request still carries that profile (`selectedConfigUuid`). */
       leadingControl:
-        profileOptions.length > 0
+        profileOptions.length > 1
           ? {
               type: 'select',
               value: selectedConfigUuid.value,
@@ -697,6 +722,30 @@ const actions = computed<ActionDef[]>(() => {
     disabled: inflight.value,
     onClick: recordSeries,
   })
+  /* "View DVR entry" — non-destructive. Follows the state action
+   * and Autorec so that on a phone its long label never pushes
+   * Stop or Delete into the `…` overflow. Whenever the event has
+   * an associated DVR entry, offer a path to inspect/edit it
+   * without manually navigating to DVR Upcoming/Finished/Failed. */
+  if (ev.dvrUuid) {
+    out.push({
+      id: 'view',
+      label: t('View DVR entry'),
+      tooltip: t("Open this event's DVR entry"),
+      onClick: viewDvrEntry,
+    })
+  }
+  return out
+}
+
+const actions = computed<ActionDef[]>(() => {
+  const ev = props.event
+  if (!ev) return []
+  const out: ActionDef[] = []
+  const play = buildPlayAction(ev)
+  if (play) out.push(play)
+  if (access.data?.dvr) out.push(...buildDvrActions(ev))
+  out.push(buildShowingsAction())
   return out
 })
 
@@ -877,20 +926,12 @@ const flags = computed(() => {
     </template>
     <div v-if="event" class="epg-event-drawer__body">
       <!--
-        Action row — Record / Stop / Delete, depending on the event's
-        dvrState. Hidden when the user lacks recorder access OR when
-        no actionable button applies (rare; would need ev.dvrState to
-        be in a 'completed*' state where neither record nor cancel
-        applies). `<ActionMenu>` is the same component DVR/Status
-        toolbars use, so the look matches the rest of the app.
-      -->
-      <!--
-        Single ActionMenu hosts every drawer action. The Record
-        action carries the DVR-profile picker as a `leadingControl`
-        so the picker + Record button render as one inline pair
-        — and if the toolbar narrows enough to push Record into the
-        `…` overflow, the picker travels with it (the pair is
-        measured as one logical entry).
+        Single ActionMenu hosts every drawer action — the same
+        component DVR/Status toolbars use. The order of `actions` is
+        the overflow priority: the first entries stay inline, the
+        rest go into `…`. The Record action carries the DVR-profile
+        picker as a `leadingControl`, so the picker + Record pair is
+        measured as one logical entry and overflows as one unit.
       -->
       <ActionMenu
         v-if="actions.length > 0"

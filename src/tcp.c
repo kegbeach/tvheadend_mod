@@ -448,7 +448,8 @@ tcp_socket_dead(int fd)
   if (recv(fd, NULL, 0, MSG_PEEK | MSG_DONTWAIT) < 0)
     return -errno;
 #else
-  if (recv(fd, NULL, 0, MSG_PEEK | MSG_DONTWAIT) == 0)
+  char c;
+  if (recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT) == 0)
     return -EIO;
 #endif
   return 0;
@@ -476,6 +477,31 @@ tcp_get_str_from_ip(const struct sockaddr_storage *sa, char *dst, size_t maxlen)
       return NULL;
   }
 
+  return dst;
+}
+
+/**
+ * Write the address as the host part of a URL. An IPv4-mapped IPv6
+ * address, as -6 gives for IPv4 clients, is written as plain IPv4.
+ * Other IPv6 addresses go in brackets. maxlen should be at least
+ * INET6_ADDRSTRLEN + 2.
+ */
+char *
+tcp_get_url_host_from_ip(const struct sockaddr_storage *sa, char *dst, size_t maxlen)
+{
+  const struct in6_addr *in6;
+  char buf[INET6_ADDRSTRLEN];
+
+  if (sa == NULL || dst == NULL || sa->ss_family != AF_INET6)
+    return tcp_get_str_from_ip(sa, dst, maxlen);
+
+  in6 = &((const struct sockaddr_in6 *)sa)->sin6_addr;
+  if (IN6_IS_ADDR_V4MAPPED(in6)) {
+    inet_ntop(AF_INET, &in6->s6_addr[12], dst, maxlen);
+  } else {
+    inet_ntop(AF_INET6, in6, buf, sizeof(buf));
+    snprintf(dst, maxlen, "[%s]", buf);
+  }
   return dst;
 }
 
@@ -583,7 +609,18 @@ try_again:
   sused = 0;
   LIST_FOREACH(tsl, &tcp_server_active, alink) {
     if (tsl->fd == fd) {
-      res = tsl;
+      /*
+       * tcp_server_active is newest first, and the kernel reuses a
+       * descriptor number only after its previous owner closed it.
+       * The first entry with this fd is therefore the caller's own
+       * connection. An older entry with the same fd belongs to a
+       * connection that already closed its socket and is about to be
+       * freed by tcp_server_loop(); it must not be returned.
+       */
+      if (res == NULL)
+        res = tsl;
+      else
+        tvhwarn(LS_TCP, "ignoring stale connection entry for fd %d", fd);
       if (!aa->aa_conn_limit && !aa->aa_conn_limit_streaming)
         break;
       continue;
@@ -595,7 +632,14 @@ try_again:
   if (res == NULL)
     return NULL;
 
-  if (aa->aa_conn_limit || aa->aa_conn_limit_streaming) {
+  /*
+   * The limits count streaming connections (plus DVR), so only a launch
+   * that is going to stream is checked. A non-streaming connection (e.g. an
+   * HTSP control connection fetching EPG or metadata) is not refused; it
+   * is checked again when it subscribes (htsp_read_loop relaunches with
+   * streaming = 1).
+   */
+  if (streaming && (aa->aa_conn_limit || aa->aa_conn_limit_streaming)) {
     used2 = aa->aa_conn_limit ? dvr_usage_count(aa) : 0;
     /* the rule is: allow if one condition is OK */
     c1 = aa->aa_conn_limit ? sused + used2 >= aa->aa_conn_limit : -1;
@@ -826,6 +870,43 @@ next:
 /**
  *
  */
+static int
+tcp_server_listen(const struct addrinfo *ai, const char *bindaddr, int port)
+{
+  const char *addr = bindaddr != NULL ? bindaddr : "*";
+  int fd;
+  int one = 1;
+  int zero = 0;
+
+  fd = tvh_socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+  if(fd == -1) {
+    tvherror(LS_TCP, "socket: %s:%i: %s", addr, port, strerror(errno));
+    return -1;
+  }
+
+  if(ai->ai_family == AF_INET6)
+    setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof(int));
+
+  setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(int));
+
+  if(bind(fd, ai->ai_addr, ai->ai_addrlen) != 0) {
+    tvherror(LS_TCP, "bind: %s:%i: %s", addr, port, strerror(errno));
+    close(fd);
+    return -1;
+  }
+
+  if(listen(fd, 511) != 0) {
+    tvherror(LS_TCP, "listen: %s:%i: %s", addr, port, strerror(errno));
+    close(fd);
+    return -1;
+  }
+
+  return fd;
+}
+
+/**
+ *
+ */
 #if ENABLE_LIBSYSTEMD_DAEMON
 static void *tcp_server_create_new
 #else
@@ -839,8 +920,6 @@ void *tcp_server_create
   struct addrinfo hints, *res, *ressave, *use = NULL;
   struct sockaddr_storage bound;
   char port_buf[6], buf[50];
-  int one = 1;
-  int zero = 0;
 
   snprintf(port_buf, 6, "%d", port);
 
@@ -870,32 +949,34 @@ void *tcp_server_create
     res = res->ai_next;
   }
 
-  fd = tvh_socket(use->ai_family, use->ai_socktype, use->ai_protocol);
+  if(use == NULL) {
+    tvherror(LS_TCP, "getaddrinfo: %s: no address", bindaddr != NULL ? bindaddr : "*");
+    freeaddrinfo(ressave);
+    return NULL;
+  }
+
+  fd = tcp_server_listen(use, bindaddr, port);
+
+  /* The dual-stack socket on [::] can fail while 0.0.0.0 is still free,
+   * for example when the port is taken on IPv6 only */
+  if(fd == -1 && use->ai_family == AF_INET6) {
+    for(res = ressave; res != NULL; res = res->ai_next)
+      if(res->ai_family == AF_INET) {
+        use = res;
+        fd = tcp_server_listen(use, bindaddr, port);
+        break;
+      }
+  }
+
   if(fd == -1) {
     freeaddrinfo(ressave);
     return NULL;
   }
 
-  if(use->ai_family == AF_INET6)
-    setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof(int));
-
-  setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(int));
-
   assert(use->ai_addrlen <= sizeof(bound));
   memset(&bound, 0, sizeof(bound));
   memcpy(&bound, use->ai_addr, use->ai_addrlen);
-  
-  x = bind(fd, use->ai_addr, use->ai_addrlen);
   freeaddrinfo(ressave);
-
-  if(x != 0)
-  {
-    tvherror(LS_TCP, "bind: %s:%i: %s", bindaddr != NULL ? bindaddr : "*", port, strerror(errno));
-    close(fd);
-    return NULL;
-  }
-
-  listen(fd, 511);
 
   ts = malloc(sizeof(tcp_server_t));
   ts->serverfd = fd;
@@ -1181,8 +1262,23 @@ pthread_t tcp_server_tid;
 void
 tcp_server_preinit(int opt_ipv6)
 {
-  if(opt_ipv6)
-    tcp_preferred_address_family = AF_INET6;
+  int fd;
+
+  if (!opt_ipv6)
+    return;
+
+  /* A kernel without IPv6 (ipv6.disable=1) cannot open the dual-stack
+   * listening sockets, so stay on IPv4 instead of listening on nothing.
+   * This only checks the socket family. Binding is left to the servers,
+   * and tcp_server_create() logs any socket or bind error. */
+  fd = tvh_socket(AF_INET6, SOCK_STREAM, 0);
+  if (fd < 0) {
+    tvhwarn(LS_TCP, "IPv6 is not available (%s), listening on IPv4 only",
+            strerror(errno));
+    return;
+  }
+  close(fd);
+  tcp_preferred_address_family = AF_INET6;
 }
 
 void

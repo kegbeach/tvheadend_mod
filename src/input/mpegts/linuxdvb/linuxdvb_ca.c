@@ -20,6 +20,7 @@
  */
 
 #include "tvheadend.h"
+#include "access.h"
 #include "linuxdvb_private.h"
 #include "notify.h"
 #include "tvhpoll.h"
@@ -614,6 +615,7 @@ linuxdvb_ca_class_state_get ( void *obj )
 const idclass_t linuxdvb_ca_class =
 {
   .ic_class      = "linuxdvb_ca",
+  .ic_perm_def   = ACCESS_ADMIN,
   .ic_caption    = N_("Linux DVB CA"),
   .ic_changed    = linuxdvb_ca_class_changed,
   .ic_get_title  = linuxdvb_ca_class_get_title,
@@ -1073,12 +1075,12 @@ void linuxdvb_transport_destroy ( linuxdvb_transport_t *lcat )
   while ((ca = LIST_FIRST(&lcat->lcat_slots)) != NULL)
     linuxdvb_ca_destroy(ca);
   LIST_REMOVE(lcat, lcat_link);
-#if ENABLE_DDCI
-  linuxdvb_ddci_destroy(lcat->lddci);
-#endif
   tvh_mutex_lock(&linuxdvb_ca_mutex);
   linuxdvb_ca_close_fd(lcat, 0);
   tvh_mutex_unlock(&linuxdvb_ca_mutex);
+#if ENABLE_DDCI
+  linuxdvb_ddci_destroy(lcat->lddci);
+#endif
   en50221_transport_destroy(lcat->lcat_transport);
   free(lcat->lcat_ca_path);
   free(lcat->lcat_name);

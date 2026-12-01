@@ -27,12 +27,14 @@
  *
  * Default sort: name ASC (dvr.js:1177-1179).
  */
+import { computed } from 'vue'
 import IdnodeGrid from '@/components/IdnodeGrid.vue'
+import { useIdnodeClassStore } from '@/stores/idnodeClass'
 import ActionMenu from '@/components/ActionMenu.vue'
 import IdnodeEditor from '@/components/IdnodeEditor.vue'
 import type { ColumnDef } from '@/types/column'
 import { useDvrRulesView } from '@/composables/useDvrRulesView'
-import { TIMEREC_FIELDS } from './dvrFieldDefs'
+import { TIMEREC_FIELDS, withServerPriEnum } from './dvrFieldDefs'
 import { adminAwareEditList } from './dvrToolbarHelpers'
 import { useI18n } from '@/composables/useI18n'
 
@@ -68,6 +70,11 @@ const cols: ColumnDef[] = [
   { field: 'comment', ...TIMEREC_FIELDS.comment, editable: true },
 ]
 
+/* Priority filter options from the class metadata, which the server
+ * localizes. See withServerPriEnum in dvrFieldDefs.ts. */
+const idnodeClass = useIdnodeClassStore()
+const gridCols = computed(() => withServerPriEnum(cols, idnodeClass.get('dvrtimerec')))
+
 /* Edit-list segments — match dvr.js:1131-1135 verbatim. */
 const EDITOR_LIST_BASE = 'name,title,channel,start,stop,weekdays,directory,config_name,comment'
 
@@ -97,7 +104,7 @@ const {
   createBase: 'dvr/timerec',
   editList,
   createList: EDITOR_LIST_BASE,
-  entityNoun: t('timer entries'),
+  confirmText: t('Do you really want to delete the selected timer entries?'),
   addTooltip: t('Add a new timer entry'),
 })
 </script>
@@ -107,11 +114,11 @@ const {
     ref="gridRef"
     endpoint="dvr/timerec/grid"
     help-page="class/dvrtimerec"
-    :columns="cols"
+    :columns="gridCols"
     store-key="dvr-timerec"
     :default-sort="{ key: 'name', dir: 'ASC' }"
     :virtual-scroller-options="{ itemSize: 36, lazy: false }"
-    count-label="timers"
+    :count-label="t('Timers')"
     edit-mode="cell"
     class="timer__grid"
     @row-dblclick="(row) => openEditor([row])"
@@ -131,7 +138,7 @@ const {
     :create-base="creatingBase"
     :level="editorLevel"
     :list="editorList"
-    :title="editingUuid ? t('Edit Timer') : t('Add Timer')"
+    :title="creatingBase ? t('Add Timer') : t('Edit Timer')"
     :inline-enum-multi-fields="['weekdays']"
     @close="closeEditor"
     @created="flipToEdit"

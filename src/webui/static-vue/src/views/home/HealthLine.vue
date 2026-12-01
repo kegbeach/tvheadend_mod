@@ -16,18 +16,21 @@
  * kept live via input_status — so this ticks without a manual
  * refresh.
  */
-import { computed, onMounted } from 'vue'
+import { computed, onBeforeUnmount, onMounted } from 'vue'
 import { CircleCheck, RadioTower, TriangleAlert } from 'lucide-vue-next'
 import { useI18n } from '@/composables/useI18n'
 import { useAccessStore } from '@/stores/access'
 import { useStatusStore } from '@/stores/status'
 import { formatBytes } from '@/utils/formatBytes'
 
-const { t } = useI18n()
+const { t, tn } = useI18n()
 const access = useAccessStore()
 
 /* Tuner inputs from status/inputs. */
 const inputs = useStatusStore('status/inputs', 'input_status', 'uuid')
+/* Listen to input_status only while Home is shown. The store is
+ * shared with Status > Stream and outlives both views. */
+let releaseInputs: (() => void) | undefined
 onMounted(() => {
   /* `status/inputs` is registered with ACCESS_ADMIN
    * (`src/api/api_status.c:250`); firing it as anonymous returns
@@ -38,7 +41,12 @@ onMounted(() => {
    * the explicit skip here so the call is suppressed regardless
    * of mount-order timing. */
   if (!access.has('admin')) return
+  releaseInputs = inputs.retain()
   inputs.fetch().catch(() => { /* fetch errors surface via inputs.error */ })
+})
+onBeforeUnmount(() => {
+  releaseInputs?.()
+  releaseInputs = undefined
 })
 
 /* Active subscriptions = total subscriptions across all tuner
@@ -59,8 +67,7 @@ const activeSubscriptions = computed(() =>
 const subscriptionsLabel = computed(() => {
   const n = activeSubscriptions.value
   if (n === 0) return t('Idle')
-  if (n === 1) return t('1 active subscription')
-  return t('{0} active subscriptions', n)
+  return tn('{0} active subscription', '{0} active subscriptions', n)
 })
 
 /* The label is a router-link to Status → Subscriptions for

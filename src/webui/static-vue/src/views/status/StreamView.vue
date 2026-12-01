@@ -7,9 +7,11 @@
  * StreamView — Status > Stream tab. Live view of tvheadend's tuner /
  * input adapters: signal, BER, errors, bandwidth.
  *
- * Backing endpoint api/status/inputs (ACCESS_ADMIN). Comet
- * notification class 'input_status' triggers refetch on any
- * server-side change (signal level updates, new subscription, etc.).
+ * Backing endpoint api/status/inputs (ACCESS_ADMIN). Once a second
+ * the server pushes each active mux's row as an 'input_status'
+ * update, which the store applies in place. A refetch would reset
+ * the server's bandwidth counter. A mux start or stop sends a
+ * reload, which refetches the list.
  *
  * Toolbar actions:
  *   - Show bandwidth — opens the live BandwidthChartDrawer with
@@ -46,7 +48,7 @@ const fmtKbps = (v: unknown) => (typeof v === 'number' ? Math.round(v / 1024).to
 const fmtPids = (v: unknown) => {
   if (!Array.isArray(v) || v.length === 0) return ''
   const sorted = [...(v as number[])].sort((a, b) => a - b)
-  if (sorted[sorted.length - 1] === 65535) return 'all'
+  if (sorted[sorted.length - 1] === 65535) return t('all')
   /*
    * Use ", " (comma + space) so long PID lists have wrap points;
    * ExtJS's formatter uses "," with no space and relies on its

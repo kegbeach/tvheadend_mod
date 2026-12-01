@@ -37,6 +37,7 @@ import { defineStore } from 'pinia'
 import { apiCall } from '@/api/client'
 import { cometClient } from '@/api/comet'
 import type { NotificationMessage } from '@/types/comet'
+import { t } from '@/composables/useI18n'
 
 export interface ServiceMapperStatus {
   /** Total services queued for the job. 0 when no job has run. */
@@ -134,8 +135,11 @@ export const useServiceMapperStore = defineStore('serviceMapper', () => {
     try {
       const res = await apiCall<StatusResponse>('service/mapper/status', {})
       status.value = applyStatusUpdate(res)
+      /* Opened during a job: resolve the name now. The next Comet
+       * update can be up to 30 s away (one per service). */
+      void resolveActiveName()
     } catch (e) {
-      error.value = e instanceof Error ? e.message : `Failed to load: ${String(e)}`
+      error.value = e instanceof Error ? e.message : t('Failed to load: {0}', String(e))
     }
   }
 
@@ -182,7 +186,7 @@ export const useServiceMapperStore = defineStore('serviceMapper', () => {
       /* Comet will deliver the post-stop status. Don't optimistic-
        * clear — the server's view is authoritative. */
     } catch (e) {
-      error.value = e instanceof Error ? e.message : `Failed to stop: ${String(e)}`
+      error.value = e instanceof Error ? e.message : t('Failed to stop: {0}', String(e))
     } finally {
       stopping.value = false
     }

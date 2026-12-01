@@ -142,9 +142,13 @@ function clickClear(): void {
 async function clickDebug(): Promise<void> {
   const ok = await toggleDebug()
   if (!ok) {
+    /* Never about rights: the server accepts the toggle from any
+     * user and only logs that the realtime log is admin-only. It
+     * fails when the server cannot be reached or has dropped this
+     * session's Comet mailbox. */
     toast.error(
       t(
-        'Could not toggle debug — the server returned an error. Check your admin permission.',
+        'Could not toggle debug — the connection to the server was interrupted. Try again in a moment.',
       ),
     )
   }
@@ -302,7 +306,9 @@ function clearFilters(): void {
         {{ tailEnabled ? t('Tail (on)') : t('Tail (paused)') }}
       </Button>
       <span class="log-view__spacer" aria-hidden="true" />
-      <span class="log-view__count" aria-live="polite">
+      <!-- No aria-live: the count changes with every log line, and
+           a screen reader would announce it each time. -->
+      <span class="log-view__count">
         {{ countLabel }}
       </span>
     </header>
@@ -331,6 +337,7 @@ function clearFilters(): void {
         type="button"
         class="log-view__regex-toggle"
         :class="{ 'log-view__regex-toggle--on': filterIsRegex }"
+        :aria-label="t('Regular expression')"
         :aria-pressed="filterIsRegex"
         @click="filterIsRegex = !filterIsRegex"
       >

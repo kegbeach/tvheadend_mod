@@ -9,11 +9,9 @@
  * with three tiered actions:
  *
  *   primary   ↵     — Open in EPG (navigates to
- *                     `/epg/table?channelName=<name>`, which
- *                     TableView consumes via its existing channel-
- *                     name column filter — same UI affordance the
- *                     user gets from typing in the column funnel
- *                     manually)
+ *                     `/epg/table?channel=<uuid>`, which TableView
+ *                     consumes as an exact channel pick shown in
+ *                     its Channel column filter)
  *   secondary ⌘↵    — Watch in external player. Opens
  *                     `/play/ticket/stream/channel/<uuid>` in a
  *                     new tab; tvheadend returns an .m3u playlist
@@ -50,6 +48,7 @@ import { Tv } from 'lucide-vue-next'
 import type { Router } from 'vue-router'
 import { apiCall } from '@/api/client'
 import { serverUrl } from '@/utils/base'
+import { currentLang, t } from '@/composables/useI18n'
 import type { useAccessStore } from '@/stores/access'
 import type { useEntityEditor } from '@/composables/useEntityEditor'
 import type { Command } from './commandRegistry'
@@ -81,6 +80,10 @@ export interface ChannelSourceDeps {
 
 const commands = ref<Command[]>([])
 let lastFetchAt = 0
+/* Language the labels were translated into. The setup wizard
+ * changes it without a page reload, so a change fetches the
+ * commands again even inside the TTL. */
+let lastFetchLang = ''
 let inflight: Promise<void> | null = null
 
 /* Reactive ref the palette consumes — re-render fires every time
@@ -94,7 +97,11 @@ export function getChannelCommands(): Ref<Command[]> {
 export function ensureChannelsLoaded(deps: ChannelSourceDeps): Promise<void> {
   const now = Date.now()
   if (inflight) return inflight
-  if (commands.value.length > 0 && now - lastFetchAt < CACHE_TTL_MS) {
+  if (
+    commands.value.length > 0 &&
+    now - lastFetchAt < CACHE_TTL_MS &&
+    lastFetchLang === currentLang()
+  ) {
     return Promise.resolve()
   }
   inflight = doFetch(deps)
@@ -107,6 +114,7 @@ async function doFetch(deps: ChannelSourceDeps): Promise<void> {
     const entries = resp.entries ?? []
     commands.value = entries.map((e) => buildChannelCommand(e, deps))
     lastFetchAt = Date.now()
+    lastFetchLang = currentLang()
   } catch {
     /* Silent fail — leave the previous cache in place so a transient
      * network blip doesn't wipe the palette's channel results. The
@@ -129,17 +137,18 @@ function buildChannelCommand(entry: ChannelListEntry, deps: ChannelSourceDeps): 
      * enforced server-side. The commands the user receives back
      * from the API are the ones they have access to. */
     keywords: ['channel'],
-    actionLabel: 'Open in EPG',
+    actionLabel: t('Open in EPG'),
     action: () => {
-      /* Pass the channel NAME (not uuid) so TableView can drop it
-       * straight into its existing channel-name column filter. The
-       * column filter is a substring match — using the name keeps
-       * the URL human-readable and reuses the same Table chrome
-       * the user already knows. Swallow NavigationFailure (e.g.
+      /* Pass the channel UUID, not the name. The server matches a
+       * channel-name filter as a caseless, unanchored regex, so
+       * "CT 1" would also list "CT 1 HD" and every other channel
+       * whose name contains it. TableView sends the uuid as the
+       * server's exact `channel` param and shows the name in its
+       * Channel column filter. Swallow NavigationFailure (e.g.
        * router-guard redirect) so an aborted navigation doesn't
        * surface as an unhandled rejection. */
       deps.router
-        .push({ name: 'epg-table', query: { channelName: name } })
+        .push({ name: 'epg-table', query: { channel: uuid } })
         .catch(() => undefined)
     },
   }
@@ -148,7 +157,7 @@ function buildChannelCommand(entry: ChannelListEntry, deps: ChannelSourceDeps): 
    * .m3u response triggers the OS player handler in a new tab so
    * the user isn't pulled out of the Vue UI. */
   cmd.secondaryAction = {
-    label: 'Watch in external player',
+    label: t('Watch in external player'),
     handler: () => openExternalPlayer(uuid, name),
   }
   /* Tertiary: Edit drawer — admin-only. The idnode editor opens for
@@ -158,7 +167,7 @@ function buildChannelCommand(entry: ChannelListEntry, deps: ChannelSourceDeps): 
    * can't follow through. */
   if (deps.access.has('admin')) {
     cmd.tertiaryAction = {
-      label: 'Edit channel',
+      label: t('Edit channel'),
       handler: () => deps.entityEditor.open(uuid),
     }
   }
@@ -188,5 +197,6 @@ function openExternalPlayer(uuid: string, name: string): void {
 export function __resetChannelSourceForTests(): void {
   commands.value = []
   lastFetchAt = 0
+  lastFetchLang = ''
   inflight = null
 }

@@ -37,9 +37,10 @@ import { ref } from 'vue'
 import IdnodeGrid from '@/components/IdnodeGrid.vue'
 import IdnodeEditor from '@/components/IdnodeEditor.vue'
 import ActionMenu from '@/components/ActionMenu.vue'
+import AccessCheckDialog from './AccessCheckDialog.vue'
 import BooleanCell from '@/components/BooleanCell.vue'
 import EnumNameCell from '@/components/EnumNameCell.vue'
-import { ChevronUp, ChevronDown } from 'lucide-vue-next'
+import { ChevronUp, ChevronDown, ShieldCheck } from 'lucide-vue-next'
 import type { ColumnDef } from '@/types/column'
 import type { BaseRow } from '@/types/grid'
 import type { ActionDef } from '@/types/action'
@@ -80,18 +81,21 @@ const LANGUAGE_ENUM = {
 const PROFILE_ENUM = {
   type: 'api' as const,
   uri: 'profile/list',
+  event: 'profile',
   params: { all: 1 },
 }
 
 const DVR_CONFIG_ENUM = {
   type: 'api' as const,
   uri: 'idnode/load',
+  event: 'dvrconfig',
   params: { enum: 1, class: 'dvrconfig' },
 }
 
 const CHANNEL_TAG_ENUM = {
   type: 'api' as const,
   uri: 'channeltag/list',
+  event: 'channeltag',
   params: { all: 1 },
 }
 
@@ -134,7 +138,6 @@ const cols: ColumnDef[] = [
     phoneRole: 'primary',
     editable: true,
   },
-  { field: 'password', sortable: false, width: 250, editable: true },
   {
     field: 'prefix',
     sortable: true,
@@ -253,12 +256,14 @@ const cols: ColumnDef[] = [
   { field: 'comment', sortable: true, filterType: 'string', width: 250, editable: true },
 ]
 
-/* Edit + create field list — `acleditor.js:13-18` `list2`. ExtJS
- * uses the SAME list for both edit and create (no narrowing), so
- * useEditorMode's createList equals editList. */
+/* Edit + create field list — `acleditor.js:13-18` `list2`, without
+ * its `password`: access entries have none, passwords are entries
+ * of their own (Users → Passwords). ExtJS uses the SAME list for
+ * both edit and create (no narrowing), so useEditorMode's
+ * createList equals editList. */
 const ACCESS_LIST =
-  'enabled,username,password,prefix,change,' +
-  'lang,webui,themeui,langui,uilevel,uilevel_nochange,admin,' +
+  'enabled,username,prefix,change,' +
+  'lang,webui,themeui,langui,default_tab,uilevel,uilevel_nochange,admin,' +
   'streaming,profile,conn_limit_type,conn_limit,' +
   'dvr,htsp_anonymize,dvr_config,' +
   'channel_min,channel_max,channel_tag_exclude,' +
@@ -318,6 +323,22 @@ const remove = useBulkAction({
  * incorrect "enabled" state is harmless server-side. */
 const { moveInflight, moveSelected, canMove } = useIdnodeMove(gridRef)
 
+/* Check access: the result of all entries for one user and address.
+ * One selected entry with a username prefills it. */
+const checkVisible = ref(false)
+const checkUsername = ref('')
+
+function openCheck(selection: BaseRow[]) {
+  const name = selection.length === 1 ? selection[0].username : ''
+  checkUsername.value = typeof name === 'string' && name !== '*' ? name : ''
+  checkVisible.value = true
+}
+
+function openCheckedEntry(uuid: string) {
+  checkVisible.value = false
+  openEditor([{ uuid }])
+}
+
 function buildActions(selection: BaseRow[], clearSelection: () => void): ActionDef[] {
   return [
     ...buildAddEditDeleteActions({
@@ -328,6 +349,13 @@ function buildActions(selection: BaseRow[], clearSelection: () => void): ActionD
       onEdit: openEditor,
       addTooltip: t('Add a new access entry'),
     }),
+    {
+      id: 'check',
+      label: t('Check access'),
+      tooltip: t('See what a user gets from all the entries together'),
+      icon: ShieldCheck,
+      onClick: () => openCheck(selection),
+    },
     {
       id: 'moveup',
       label: t('Move up'),
@@ -378,9 +406,15 @@ function buildActions(selection: BaseRow[], clearSelection: () => void): ActionD
     :create-base="creatingBase"
     :level="editorLevel"
     :list="editorList"
-    :title="editingUuid ? t('Edit Access Entry') : t('Add Access Entry')"
+    :title="creatingBase ? t('Add Access Entry') : t('Edit Access Entry')"
     @close="closeEditor"
     @created="flipToEdit"
+  />
+  <AccessCheckDialog
+    :visible="checkVisible"
+    :username="checkUsername"
+    @close="checkVisible = false"
+    @open-entry="openCheckedEntry"
   />
 </template>
 

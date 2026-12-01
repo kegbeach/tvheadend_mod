@@ -31,7 +31,7 @@
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
-import { HelpCircle, Pencil } from 'lucide-vue-next'
+import { HelpCircle } from 'lucide-vue-next'
 import DataGrid from './DataGrid.vue'
 import SearchInput from './SearchInput.vue'
 import { buildActiveColumnFilterRows } from './columnFilterSummary'
@@ -45,6 +45,7 @@ import { GRID_LIMIT_ALL } from '@/api/gridConstants'
 import { useIdnodeClassStore } from '@/stores/idnodeClass'
 import { createDebounce } from '@/utils/debounce'
 import { fmtDate } from '@/utils/formatTime'
+import { fmtPassword } from '@/utils/formatPassword'
 import { reorderRowsBySlot } from '@/utils/slotReorder'
 import GridSettingsMenu from './GridSettingsMenu.vue'
 import NumericFilterControls, {
@@ -60,7 +61,7 @@ import { useI18n } from '@/composables/useI18n'
 import { useIsPhone } from '@/composables/useIsPhone'
 import { useHelp } from '@/composables/useHelp'
 
-const { t } = useI18n()
+const { t, tn } = useI18n()
 import IdnodeFieldString from './idnode-fields/IdnodeFieldString.vue'
 import IdnodeFieldNumber from './idnode-fields/IdnodeFieldNumber.vue'
 import IdnodeFieldEnum from './idnode-fields/IdnodeFieldEnum.vue'
@@ -265,7 +266,7 @@ interface Props {
   editMode?: 'cell'
   /*
    * When true, the grid auto-activates cell-edit mode on mount and
-   * the pencil toggle is hidden — the grid is permanently in edit
+   * the Edit cells toggle is hidden — the grid is permanently in edit
    * mode. Used by single-purpose editing surfaces (e.g. the
    * ChannelManageDrawer, where the user opened a dedicated drawer
    * to mutate; the regular read mode would be pointless there).
@@ -720,11 +721,20 @@ function setLevelOverride(v: UiLevel | null) {
   }
 }
 
+/* The grid's level without the phone clamp below. The views open
+ * their editor drawer at this level (useEditorMode): at phone
+ * width the cards show only their phone fields, but the drawer
+ * lists every field and has its own View level select. */
+const editorLevel = computed<UiLevel>(() => {
+  if (props.lockLevel) return props.lockLevel
+  if (access.locked) return access.uilevel
+  return levelOverride.value ?? access.uilevel
+})
+
 const effectiveLevel = computed<UiLevel>(() => {
   if (props.lockLevel) return props.lockLevel
   if (isPhone.value) return 'basic'
-  if (access.locked) return access.uilevel
-  return levelOverride.value ?? access.uilevel
+  return editorLevel.value
 })
 
 function resetGridPrefs() {
@@ -1086,9 +1096,34 @@ const timeFields = computed<Set<string>>(() => {
 })
 
 /*
+ * Set of property ids flagged `password` (PO_PASSWORD). The grid
+ * endpoint still carries the stored value, so `decoratedColumns`
+ * masks these cells with `fmtPassword`. Only the drawer's
+ * IdnodeFieldString can reveal it, behind its show/hide toggle.
+ *
+ * Defense in depth: the set is empty until the class metadata
+ * arrives (and stays empty if the fetch fails), and rows are not
+ * held back for it. Until then only columns a view masks itself
+ * are masked, so a view that knows a column holds a password
+ * (Users -> Passwords) sets `format: fmtPassword` on it, and that
+ * column is masked from the first render.
+ */
+const passwordFields = computed<Set<string>>(() => {
+  const meta = idnodeClass.get(entityClass.value)
+  if (!meta) return new Set()
+  return new Set(meta.props.filter((p) => p.password).map((p) => p.id))
+})
+
+/*
  * Caller-supplied columns decorated with a generated `format`
- * function. Caller's own `format` always wins (e.g. `fmtSize` on
- * filesize, `fmtDuration` on a duration column). Otherwise:
+ * function. Password columns are masked first, overriding any
+ * caller `format` / `cellComponent` so a caller cannot unmask the
+ * stored value. They also drop `editable`: `isInlineEditable` only
+ * rejects flagged `str` props, and every PO_PASSWORD prop is a
+ * PT_STR today, so this guards a flagged prop of another type
+ * whose inline editor would show the value. Otherwise the caller's
+ * own `format` always wins (e.g. `fmtSize` on filesize,
+ * `fmtDuration` on a duration column), and:
  *   1. enum columns get a key→label mapper (server's localised
  *      label rather than the raw int).
  *   2. PT_TIME columns get `fmtDate` (epoch → locale string,
@@ -1103,6 +1138,9 @@ const decoratedColumns = computed<ColumnDef[]>(() =>
    * the user's persisted column-order rides through the format /
    * edit-gate decoration into the eventual DataGrid render. */
   orderedColumns.value.map((col) => {
+    if (passwordFields.value.has(col.field)) {
+      return { ...col, format: fmtPassword, cellComponent: undefined, editable: false }
+    }
     if (col.format || col.cellComponent) return col
     const labels = enumLabels.value[col.field]
     if (labels) {
@@ -1127,7 +1165,14 @@ onMounted(async () => {
     metadataReady.value = true
     return
   }
-  await idnodeClass.ensure(entityClass.value)
+  /* `ensure` resolves null on a failed fetch. Should it ever reject,
+   * treat it the same (no metadata, defaults apply) rather than
+   * leave the grid in its loading state for good. */
+  try {
+    await idnodeClass.ensure(entityClass.value)
+  } catch {
+    /* fall through */
+  }
   metadataReady.value = true
 })
 
@@ -1875,7 +1920,9 @@ function toggleEditMode() {
  * cells whose props lack a deferred descriptor (inline
  * arrays, no enum, multi-select) are skipped. The fetch
  * cache de-dupes across columns sharing a URI, so each
- * descriptor incurs at most one round-trip per session. */
+ * descriptor incurs at most one round-trip until its list
+ * changes. A failed prefetch is dropped, and the editor
+ * fetches the list again when it opens. */
 watch(isInEditMode, (entering) => {
   if (entering) {
     /* Comet auto-refresh stays live during edit mode. The
@@ -1894,7 +1941,7 @@ function prefetchEditableEnums(): void {
     if (!col.editable) continue
     const prop = propFor(col)
     if (prop && isDeferredEnum(prop.enum)) {
-      void fetchDeferredEnum(prop.enum)
+      fetchDeferredEnum(prop.enum).catch(() => {})
     }
     /* Also prefetch the column's enumSource (e.g.
      * CHANNEL_ENUM on autorec's `channel` field) — even
@@ -1906,7 +1953,7 @@ function prefetchEditableEnums(): void {
      * cache can't share (e.g. same URI, different
      * params). */
     if (col.enumSource && isDeferredEnum(col.enumSource)) {
-      void fetchDeferredEnum(col.enumSource)
+      fetchDeferredEnum(col.enumSource).catch(() => {})
     }
   }
 }
@@ -1941,14 +1988,16 @@ const confirmDialog = useConfirmDialog()
 async function confirmDiscardIfDirty(): Promise<boolean> {
   if (!inlineEdit || !inlineEdit.hasDirty.value) return true
   const rows = inlineEdit.dirtyRowCount.value
-  /* Singular vs plural is built into the ngettext-style msgid:
-   * '1 row' for rows === 1, '{0} rows' otherwise. Translators get
-   * grammatically correct copy for their language without the
-   * client juggling rules; novel-string fallback for languages
-   * tvheadend doesn't ship is the English form. */
-  const rowsPhrase = rows === 1 ? t('1 row') : t('{0} rows', rows)
+  /* The whole sentence is one plural message, so each language
+   * picks the form of "row" for the count and builds the rest of
+   * the sentence around it. Without a translation it reads in
+   * English, "1 row" or "{0} rows". */
   return await confirmDialog.ask(
-    t('You have unsaved cell edits across {0}. Discard them?', rowsPhrase),
+    tn(
+      'You have unsaved cell edits across {0} row. Discard them?',
+      'You have unsaved cell edits across {0} rows. Discard them?',
+      rows,
+    ),
     {
       header: t('Unsaved changes'),
       acceptLabel: t('Discard'),
@@ -2222,6 +2271,7 @@ function commitCellWithValidation(
   if (!inlineEdit) return
   const uuid = row.uuid as string | undefined
   if (!uuid) return
+  if (escapedCell !== null && escapedCell.uuid === uuid && escapedCell.field === col.field) return
   const prop = propFor(col)
   const next = new Map(cellErrors.value)
   if (prop) {
@@ -2294,6 +2344,17 @@ const editGatedColumns = computed<ColumnDef[]>(() =>
   }),
 )
 
+/* Columns whose cells the Edit cells button makes editable. In
+ * read mode a click on a cell only selects the row, so these
+ * cells carry a tooltip that says how to change them (see the
+ * column-pt binding in the template). */
+const editHintFields = computed<ReadonlySet<string>>(() => {
+  if (!inlineEdit || isInEditMode.value || props.alwaysEdit) return new Set()
+  return new Set(
+    decoratedColumns.value.filter((c) => isInlineEditable(c)).map((c) => c.field),
+  )
+})
+
 async function onSaveEdits() {
   if (!inlineEdit) return
   try {
@@ -2324,10 +2385,9 @@ async function onSaveEdits() {
       isInEditMode.value = false
     }
   } catch (err) {
-    /* Keep the dirty state — user can fix and retry. The
-     * error toast is the consumer view's responsibility once
-     * a higher-level error surface lands; for now the
-     * console-level log is enough to debug. */
+    /* save() has already shown the error dialog and kept the
+     * dirty store. Stay in edit mode with the pending edits on
+     * screen so the user can fix them and press Save again. */
     console.error('inline-edit save failed:', err)
   }
 }
@@ -2413,16 +2473,30 @@ function onRowReorder(event: {
  * and the sort recomputes — the row snaps to its final spot.
  * scrollToUuid then keeps the row in view at its new home so
  * the user sees where it landed. cell-edit-cancel (Escape)
- * also clears the flag without a snap because useInlineEdit's
- * commit hadn't actually fired by Escape (PrimeVue's editor
- * discards on cancel). */
+ * also clears the flag, and onCellEditCancel puts back the
+ * cell's click-in state, so the row stays where it was.
+ *
+ * `wasDirty`, `dirtyValue` and `error` complete that click-in
+ * snapshot for Escape: whether the cell was dirty, its dirty
+ * value and its validation error. */
 const activelyEditingRowField = ref<{
   uuid: string
   field: string
   pinnedValue: unknown
+  wasDirty: boolean
+  dirtyValue: unknown
+  error: string | undefined
 } | null>(null)
 
+/* The cell whose editor Escape closed, until a cell editor opens
+ * again. An editor can still emit while Vue removes it: Chrome
+ * blurs the focused input on removal, and the channel number
+ * editor commits a trimmed "12." on blur. That value would undo
+ * the Escape, so commitCellWithValidation drops it. */
+let escapedCell: { uuid: string; field: string } | null = null
+
 function onCellEditInit(event: { data: Row; field: string }): void {
+  escapedCell = null
   const uuid = (event.data as { uuid?: string }).uuid
   if (!uuid) return
   /* Snapshot the row's current effective sort value — dirty
@@ -2434,12 +2508,26 @@ function onCellEditInit(event: { data: Row; field: string }): void {
   const pinnedValue = fieldMap?.has(event.field)
     ? fieldMap.get(event.field)
     : (event.data as Record<string, unknown>)[event.field]
-  activelyEditingRowField.value = { uuid, field: event.field, pinnedValue }
+  activelyEditingRowField.value = {
+    uuid,
+    field: event.field,
+    pinnedValue,
+    wasDirty: fieldMap?.has(event.field) ?? false,
+    dirtyValue: fieldMap?.get(event.field),
+    error: cellErrors.value.get(errorKey(uuid, event.field)),
+  }
 }
 
 function onCellEditComplete(event: { data: Row; field: string }): void {
   const uuid = (event.data as { uuid?: string }).uuid
-  activelyEditingRowField.value = null
+  /* Clear the flag only when it belongs to this cell. PrimeVue
+   * completes a cell 1 ms after a mousedown outside it. A click
+   * that lands within that time opens the next cell first, and
+   * the next cell's click-in state must stay for Escape. */
+  const active = activelyEditingRowField.value
+  if (active !== null && active.uuid === uuid && active.field === event.field) {
+    activelyEditingRowField.value = null
+  }
   /* Re-evaluate smart-clear now that the user has actually
    * finished editing. Per-keystroke commits skipped this; the
    * final value might match the server (the user backspaced
@@ -2461,8 +2549,39 @@ function onCellEditComplete(event: { data: Row; field: string }): void {
   }
 }
 
-function onCellEditCancel(): void {
+/* Escape. PrimeVue only closes the editor here — its own
+ * discard works for editors bound to its row copy, but ours
+ * commit every keystroke straight into the dirty store. Put
+ * the cell back as it was at click-in: dirty or not, the same
+ * dirty value (kept dirty even if it matches the server value
+ * now) and the same validation error. Enum pickers (PrimeVue
+ * Select) stop Escape themselves, so it gets here from the
+ * text and number editors only.
+ *
+ * The key stops at the cell. Bubbling on, it would also reach
+ * an enclosing drawer (ChannelManageDrawer), whose unsaved-
+ * changes check would find nothing pending after the restore
+ * and close without asking. A second Escape closes the drawer. */
+function onCellEditCancel(event: { originalEvent?: Event; data: Row; field: string }): void {
+  event.originalEvent?.stopPropagation()
+  const before = activelyEditingRowField.value
   activelyEditingRowField.value = null
+  const uuid = (event.data as { uuid?: string }).uuid
+  if (!inlineEdit || !before) return
+  if (before.uuid !== uuid || before.field !== event.field) return
+  if (before.wasDirty) {
+    inlineEdit.commitCell(before.uuid, before.field, before.dirtyValue, {
+      skipSmartClear: true,
+    })
+  } else {
+    inlineEdit.revertCell(before.uuid, before.field)
+  }
+  const m = new Map(cellErrors.value)
+  const key = errorKey(before.uuid, before.field)
+  if (before.error === undefined) m.delete(key)
+  else m.set(key, before.error)
+  cellErrors.value = m
+  escapedCell = { uuid: before.uuid, field: before.field }
 }
 
 /* Project dirty values for the reorder field onto each row, then
@@ -2592,6 +2711,7 @@ defineExpose({
    * GridSettingsMenu uses. Computed; read as `.value`. */
   isAtDefaults,
   effectiveLevel,
+  editorLevel,
   scrollToUuid,
   /* Exposed for tests + parent views that need direct access
    * to the dirty state (e.g. unsaved-changes warning before
@@ -2650,9 +2770,9 @@ defineExpose({
         "
         :title="
           hasValidationErrors
-            ? t('Resolve {0} before saving', cellErrors.size === 1 ? t('1 validation error') : t('{0} validation errors', cellErrors.size))
+            ? tn('Resolve {0} validation error before saving', 'Resolve {0} validation errors before saving', cellErrors.size)
             : inlineEdit.dirtyRowCount.value
-              ? t('Save changes to {0}', inlineEdit.dirtyRowCount.value === 1 ? t('1 row') : t('{0} rows', inlineEdit.dirtyRowCount.value))
+              ? tn('Save changes to {0} row', 'Save changes to {0} rows', inlineEdit.dirtyRowCount.value)
               : t('Save pending changes')
         "
         @click="onSaveEdits"
@@ -2726,6 +2846,13 @@ defineExpose({
            * affordance). */
           'data-editable': col.editable ? '' : null,
         },
+        /* `bodyCell` lands on the td only, the header keeps
+         * its own title. */
+        bodyCell: {
+          title: editHintFields.has(col.field)
+            ? t('Click Edit cells to change this value')
+            : undefined,
+        },
       })
     "
     :root-data-attrs="{ 'data-grid-key': storeKey }"
@@ -2783,9 +2910,8 @@ defineExpose({
         (which is hidden via the v-if below). Pattern A:
         Save commits + auto-exits, Cancel discards + auto-
         exits. The Edit cells *toggle* lives in the right
-        cluster as an icon (matches the View options cog —
-        both are grid-behaviour meta-controls, not row
-        operations).
+        cluster next to the View options cog (both are
+        grid-behaviour meta-controls, not row operations).
       -->
       <template v-if="inlineEdit && isInEditMode">
         <button
@@ -2798,9 +2924,9 @@ defineExpose({
           "
           :title="
             hasValidationErrors
-              ? t('Resolve {0} before saving', cellErrors.size === 1 ? t('1 validation error') : t('{0} validation errors', cellErrors.size))
+              ? tn('Resolve {0} validation error before saving', 'Resolve {0} validation errors before saving', cellErrors.size)
               : inlineEdit.dirtyRowCount.value
-                ? t('Save changes to {0} and exit edit mode', inlineEdit.dirtyRowCount.value === 1 ? t('1 row') : t('{0} rows', inlineEdit.dirtyRowCount.value))
+                ? tn('Save changes to {0} row and exit edit mode', 'Save changes to {0} rows and exit edit mode', inlineEdit.dirtyRowCount.value)
                 : t('Save pending changes and exit edit mode')
           "
           @click="onSaveEdits"
@@ -2885,10 +3011,13 @@ defineExpose({
           @update:model-value="onToolbarSearchInput"
         />
         <!--
-          Edit cells toggle — pencil icon, sized + styled to
-          match the View options cog beside it. Lives in the
-          right cluster (grid-behaviour meta-controls)
-          alongside search / sort / view options, NOT in the
+          Edit cells toggle — a text button like the row
+          actions on the left. View options and Help beside it
+          stay icon-only, but this one changes what a click on
+          a cell does, and as a bare pencil icon it was easy to
+          miss. Lives in the right cluster (grid-behaviour
+          meta-controls) alongside search / sort / view
+          options, NOT in the
           left cluster with the consumer's row actions
           (Add / Edit / Delete) — they're a different
           conceptual category. Hidden on phone (cell editing
@@ -2921,7 +3050,7 @@ defineExpose({
           :aria-label="t('Edit cells in this grid')"
           @click="toggleEditMode"
         >
-          <Pencil :size="16" :stroke-width="2" />
+          {{ t('Edit cells') }}
         </button>
         <GridSettingsMenu
           :columns="orderedColumns"
@@ -3467,22 +3596,26 @@ defineExpose({
   background: color-mix(in srgb, var(--tvh-primary) 88%, black);
 }
 
-/* Edit cells toggle — pencil icon button in the right
- * cluster. Visual treatment matches `<SettingsPopover>`'s
- * cog button (32×32, transparent bg, neutral border, primary
- * tint on hover) so the two icon controls read as a coherent
- * cluster. Distinct class rather than reusing the popover's
- * scoped class — would couple us to its style internals. */
+/* Edit cells toggle — text button in the right cluster. Same
+ * chrome as `<SettingsPopover>`'s cog button (32 px high,
+ * neutral border, primary tint on hover), with the padding and
+ * font of the toolbar's labelled action buttons
+ * (`.action-menu__btn`), which carry no icon either. Distinct
+ * class rather than reusing the popover's scoped class — would
+ * couple us to its style internals. */
 .idnode-grid__edit-toggle {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 32px;
   height: 32px;
+  padding: 4px 12px;
   background: var(--tvh-bg-page);
   color: var(--tvh-text);
   border: 1px solid var(--tvh-border);
   border-radius: var(--tvh-radius-sm);
+  font: inherit;
+  font-size: var(--tvh-text-md);
+  white-space: nowrap;
   cursor: pointer;
   flex: 0 0 auto;
   transition: background var(--tvh-transition);
@@ -3506,8 +3639,8 @@ defineExpose({
   cursor: not-allowed;
 }
 
-/* Help button — same 32 px icon-button shape the edit-toggle
- * uses so the two sit symmetrically at the right end of the
+/* Help button — 32 px icon button with the same chrome as the
+ * edit-toggle, so the two sit evenly at the right end of the
  * toolbar. The `aria-pressed` state lights the button with a
  * primary tint when the help dialog is open for this grid. */
 .idnode-grid__help {
