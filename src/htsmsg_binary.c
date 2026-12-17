@@ -61,9 +61,9 @@ htsmsg_binary_des0(htsmsg_t *msg, const uint8_t *buf, size_t len)
     } else if (type == HMF_LIST || type == HMF_MAP) {
       tlen += sizeof(htsmsg_t);
     } else if (type == HMF_UUID) {
-      tlen = UUID_BIN_SIZE;
-      if (tlen != datalen)
+      if (datalen != UUID_BIN_SIZE)
         return -1;
+      tlen += UUID_BIN_SIZE;
     }
     f = malloc(tlen);
     if (f == NULL)
@@ -366,7 +366,7 @@ htsmsg_binary_serialize0(htsmsg_t *msg, void **datap, size_t *lenp, int maxlen)
   if(len > maxlen)
     return -1;
 
-  data = malloc(len);
+  data = tvh_malloc(len);
 
   htsmsg_binary_write(msg, data);
   *datap = data;
@@ -387,7 +387,7 @@ htsmsg_binary_serialize(htsmsg_t *msg, void **datap, size_t *lenp, int maxlen)
   if(len + 4 > maxlen)
     return -1;
 
-  data = malloc(len + 4);
+  data = tvh_malloc(len + 4);
 
   data[0] = len >> 24;
   data[1] = len >> 16;
