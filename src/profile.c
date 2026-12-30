@@ -451,6 +451,18 @@ const idclass_t profile_class =
       .def.i    = PROFILE_SVF_NONE,
       .group    = 1
     },
+    /* kegbeach: start service randomization logic */
+    {
+      .type     = PT_BOOL,
+      .id       = "rndservice",
+      .name     = N_("Randomize service selection"),
+      .desc     = N_("Randomizes the service used when tuning a channel."),
+      .off      = offsetof(profile_t, pro_rndservice),
+      .opts     = PO_EXPERT,
+      .def.i    = 1,
+      .group    = 1
+    },
+    /* kegbeach: end service randomization logic */
     { }
   }
 };

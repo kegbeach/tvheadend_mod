@@ -578,6 +578,29 @@ service_find_instance
     return NULL;
   }
 
+  /* kegbeach: start service randomization logic */
+  if (pro && pro->pro_rndservice) {
+      service_instance_t *candidate;
+      unsigned int seen = 0;
+      const int allow_preemption = si->si_weight > 0;
+
+      TAILQ_FOREACH(candidate, sil, si_link) {
+          /* Skip previously failed instances */
+          if (candidate->si_error)
+              continue;
+
+          /* Respect resource availability */
+          if (candidate->si_weight > 0 &&
+              (!allow_preemption || candidate->si_weight >= weight))
+              continue;
+
+          /* Reservoir sampling */
+          if (random() % ++seen == 0)
+              si = candidate;
+      }
+  }
+  /* kegbeach: end service randomization logic */
+
   /* Start */
   tvhtrace(LS_SERVICE, "will start new instance %d", si->si_instance);
   if (service_start(si->si_s, si->si_instance, weight, flags, timeout, postpone)) {
